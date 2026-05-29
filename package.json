@@ -3,6 +3,9 @@
   "version": "2.0.0",
   "description": "TeleConsult Doctor-Patient Platform Backend",
   "main": "index.js",
+  "engines": {
+    "node": "20.x"
+  },
   "scripts": {
     "dev": "nodemon --exec ts-node src/app.ts",
     "build": "tsc",
