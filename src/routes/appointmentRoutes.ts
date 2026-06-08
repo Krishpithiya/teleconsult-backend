@@ -21,6 +21,7 @@ import {
 const router = express.Router();
 
 // ── Patient routes ────────────────────────────────────────────────────────
+router.post("/",          protect, isPatient, bookAppointment);
 router.post("/book",      protect, isPatient, bookAppointment);
 router.get("/my",         protect, isPatient, getMyAppointmentsPatient);
 

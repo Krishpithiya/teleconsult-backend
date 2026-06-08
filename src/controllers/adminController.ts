@@ -6,6 +6,16 @@ import Appointment from "../models/Appointment";
 import { sendNotification } from "../socket/notificationService";
 import { io } from "../app";
 
+const isCompleteDoctorProfile = (profile: any): boolean => {
+  return (
+    !!profile.specialization &&
+    profile.experience >= 0 &&
+    profile.consultationFee > 0 &&
+    Array.isArray(profile.availableDays) &&
+    profile.availableDays.length > 0
+  );
+};
+
 // ═══════════════════════════════════════════════════════════════════════════
 //  GET platform-wide stats
 //  GET /api/admin/stats
@@ -197,6 +207,14 @@ export const verifyDoctorAdmin = async (
 
     user.isVerified = isVerified;
     await user.save();
+
+    if (isVerified) {
+      const profile = await DoctorProfile.findOne({ user: userIdParam });
+      if (profile && profile.isProfileComplete !== isCompleteDoctorProfile(profile)) {
+        profile.isProfileComplete = isCompleteDoctorProfile(profile);
+        await profile.save();
+      }
+    }
 
     // Notify doctor via socket
     sendNotification(io, userIdParam, {

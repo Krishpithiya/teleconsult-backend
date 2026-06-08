@@ -1,9 +1,115 @@
 import { Request, Response } from "express";
 import DoctorProfile, { IDoctorProfile } from "../models/DoctorProfile";
+import Appointment from "../models/Appointment";
 import User from "../models/User";
 import { AuthRequest } from "../middleware/authMiddleware";
 import { DoctorSearchQuery } from "../types/index";
 import mongoose from "mongoose";
+
+const VALID_DAYS = ["Monday","Tuesday","Wednesday","Thursday","Friday","Saturday","Sunday"];
+
+const getDayName = (date: Date): string => {
+  return VALID_DAYS[date.getDay() === 0 ? 6 : date.getDay() - 1];
+};
+
+const getQueryString = (value: unknown): string | undefined => {
+  if (Array.isArray(value)) return typeof value[0] === "string" ? value[0] : undefined;
+  return typeof value === "string" ? value : undefined;
+};
+
+const normalizeDayName = (value?: string): string | undefined => {
+  if (!value) return undefined;
+  const lower = value.trim().toLowerCase();
+  return VALID_DAYS.find((day) => day.toLowerCase() === lower);
+};
+
+const isTruthyFlag = (value: unknown): boolean => {
+  return value === true || value === "true" || value === 1 || value === "1";
+};
+
+const isInactiveFlag = (value: unknown): boolean => {
+  return value === false || value === "false" || value === 0 || value === "0";
+};
+
+const isPublicDoctorProfileComplete = (profile: any): boolean => {
+  return (
+    !!profile?.specialization &&
+    Number(profile?.experience) >= 0 &&
+    Number(profile?.consultationFee) > 0
+  );
+};
+
+const buildPublicDoctorProfile = (user: any, profile: any = null) => ({
+  _id: profile?._id || `default-${user._id.toString()}`,
+  user: {
+    _id: user._id,
+    name: user.name,
+    email: user.email,
+    phone: user.phone,
+    avatar: user.avatar,
+    role: user.role,
+    isVerified: isTruthyFlag(user.isVerified),
+    isActive: !isInactiveFlag(user.isActive),
+  },
+  specialization: profile?.specialization || "General Physician",
+  qualifications: profile?.qualifications || [],
+  experience: Number(profile?.experience) || 0,
+  consultationFee: Number(profile?.consultationFee) || 0,
+  bio: profile?.bio || "",
+  languages: profile?.languages?.length ? profile.languages : ["English"],
+  availableDays: profile?.availableDays || [],
+  averageRating: Number(profile?.averageRating) || 0,
+  totalReviews: Number(profile?.totalReviews) || 0,
+  isProfileComplete: !!profile?.isProfileComplete,
+  profileExists: !!profile,
+});
+
+const parseDateOnly = (value?: string): Date | null => {
+  if (!value) return null;
+  const match = value.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (!match) return null;
+
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const parsed = new Date(year, month - 1, day, 12, 0, 0, 0);
+
+  if (
+    parsed.getFullYear() !== year ||
+    parsed.getMonth() !== month - 1 ||
+    parsed.getDate() !== day
+  ) {
+    return null;
+  }
+
+  return parsed;
+};
+
+const getDateRange = (date: Date) => {
+  const start = new Date(date);
+  start.setHours(0, 0, 0, 0);
+  const end = new Date(start);
+  end.setDate(start.getDate() + 1);
+  return { start, end };
+};
+
+const normalizeAvailableDays = (availableDays: any[] = []) => {
+  return availableDays
+    .filter((dayEntry) => VALID_DAYS.includes(dayEntry?.day))
+    .map((dayEntry) => ({
+      day: dayEntry.day,
+      slots: Array.isArray(dayEntry.slots)
+        ? dayEntry.slots
+            .filter((slot: any) => slot?.startTime && slot?.endTime)
+            .map((slot: any) => ({
+              startTime: slot.startTime,
+              endTime: slot.endTime,
+              isBooked: false,
+            }))
+        : [],
+    }))
+    .filter((dayEntry) => dayEntry.slots.length > 0);
+};
 
 // ═══════════════════════════════════════════════════════════════════════════
 //  DOCTOR — Create or Update their own profile
@@ -45,22 +151,24 @@ export const upsertDoctorProfile = async (
     }
 
     const profileData = {
-      user: userId,
       specialization,
-      qualifications: qualifications || [],
+      qualifications: Array.isArray(qualifications) ? qualifications : [],
       experience,
       consultationFee,
       bio: bio || "",
-      languages: languages || ["English"],
-      availableDays: availableDays || [],
+      languages: Array.isArray(languages) && languages.length ? languages : ["English"],
+      availableDays: normalizeAvailableDays(availableDays || []),
     };
 
-    // upsert: create if not exists, update if exists
-    const profile = await DoctorProfile.findOneAndUpdate(
-      { user: userId },
-      profileData,
-      { new: true, upsert: true, runValidators: true }
-    ).populate("user", "name email phone avatar isVerified");
+    let profile = await DoctorProfile.findOne({ user: userId });
+    if (!profile) {
+      profile = new DoctorProfile({ user: userId, ...profileData });
+    } else {
+      profile.set(profileData);
+    }
+
+    await profile.save();
+    await profile.populate("user", "name email phone avatar isVerified");
 
     res.status(200).json({
       success: true,
@@ -117,17 +225,36 @@ export const getDoctorById = async (
       return;
     }
 
-    const profile = await DoctorProfile.findOne({ user: userId }).populate(
-      "user",
-      "name email phone avatar isVerified isActive"
-    );
+    const doctorUser = await User.findOne({
+      _id: userId,
+      role: "doctor",
+    }).select("name email phone avatar role isVerified isActive");
 
-    if (!profile) {
-      res.status(404).json({ success: false, message: "Doctor profile not found." });
+    if (!doctorUser || doctorUser.isActive === false) {
+      res.status(404).json({ success: false, message: "Doctor not found." });
       return;
     }
 
-    res.status(200).json({ success: true, profile });
+    const profile = await DoctorProfile.findOne({ user: userId });
+    console.log("[doctors:detail]", {
+      doctorId: doctorUser?._id?.toString?.(),
+      name: doctorUser?.name,
+      role: doctorUser?.role,
+      isVerified: doctorUser?.isVerified,
+      isActive: doctorUser?.isActive,
+      profileExists: !!profile,
+      storedIsProfileComplete: profile?.isProfileComplete,
+      computedIsProfileComplete: isPublicDoctorProfileComplete(profile),
+      availableDays: profile?.availableDays?.map((d: any) => ({
+        day: d.day,
+        slots: d.slots?.length || 0,
+      })),
+    });
+
+    res.status(200).json({
+      success: true,
+      profile: buildPublicDoctorProfile(doctorUser, profile),
+    });
   } catch (error: any) {
     res.status(500).json({ success: false, message: error.message });
   }
@@ -155,8 +282,97 @@ export const searchDoctors = async (
     const limitNum = Math.min(50, Math.max(1, parseInt(limit)));
     const skip     = (pageNum - 1) * limitNum;
 
+    {
+      const userFilter: any = {
+        role: "doctor",
+      };
+
+      if (name) {
+        userFilter.name = { $regex: name, $options: "i" };
+      }
+
+      const doctorUsers = await User.find(userFilter)
+        .select("name email avatar phone role isVerified isActive")
+        .sort({ createdAt: -1 });
+
+      const doctorUserIds = doctorUsers.map((user) => user._id);
+      const profiles = await DoctorProfile.find({ user: { $in: doctorUserIds } });
+      const profileByUserId = new Map(
+        profiles.map((profile) => [profile.user.toString(), profile])
+      );
+
+      const visibleProfiles = doctorUsers
+        .map((doctorUser) => {
+          const profile = profileByUserId.get(doctorUser._id.toString()) || null;
+          const profileSpecialization = profile?.specialization || "";
+          const profileFee = Number(profile?.consultationFee) || 0;
+
+          let included = true;
+          const reasons: string[] = [];
+
+          if (doctorUser.role !== "doctor") {
+            included = false;
+            reasons.push("user role is not doctor");
+          }
+          if (!isTruthyFlag(doctorUser.isVerified)) {
+            included = false;
+            reasons.push("doctor user is not admin verified");
+          }
+          if (isInactiveFlag(doctorUser.isActive)) {
+            included = false;
+            reasons.push("doctor user is inactive");
+          }
+          if (
+            specialization &&
+            !profileSpecialization.toLowerCase().includes(String(specialization).toLowerCase())
+          ) {
+            included = false;
+            reasons.push("profile specialization does not match filter");
+          }
+          if (minFee && profileFee < parseFloat(minFee)) {
+            included = false;
+            reasons.push("profile consultationFee is below minFee filter");
+          }
+          if (maxFee && profileFee > parseFloat(maxFee)) {
+            included = false;
+            reasons.push("profile consultationFee is above maxFee filter");
+          }
+
+          if (included) reasons.push("included: doctor user visible to patients");
+
+          console.log("[doctors:list]", {
+            userName: doctorUser.name,
+            userRole: doctorUser.role,
+            userIsVerified: doctorUser.isVerified,
+            normalizedUserIsVerified: isTruthyFlag(doctorUser.isVerified),
+            userIsActive: doctorUser.isActive,
+            normalizedUserIsActive: !isInactiveFlag(doctorUser.isActive),
+            profileExists: !!profile,
+            profileIsProfileComplete: profile?.isProfileComplete ?? null,
+            profileIsActive: (profile as any)?.isActive ?? null,
+            reason: reasons.join("; "),
+          });
+
+          return included ? buildPublicDoctorProfile(doctorUser, profile) : null;
+        })
+        .filter(Boolean);
+
+      const total = visibleProfiles.length;
+      const pagedProfiles = visibleProfiles.slice(skip, skip + limitNum);
+
+      res.status(200).json({
+        success: true,
+        total,
+        page: pageNum,
+        totalPages: Math.ceil(total / limitNum),
+        count: pagedProfiles.length,
+        profiles: pagedProfiles,
+      });
+      return;
+    }
+
     // ── Build the profile filter ──────────────────────────────────────────
-    const profileFilter: any = { isProfileComplete: true };
+    const profileFilter: any = {};
 
     if (specialization) {
       profileFilter.specialization = {
@@ -167,8 +383,8 @@ export const searchDoctors = async (
 
     if (minFee || maxFee) {
       profileFilter.consultationFee = {};
-      if (minFee) profileFilter.consultationFee.$gte = parseFloat(minFee);
-      if (maxFee) profileFilter.consultationFee.$lte = parseFloat(maxFee);
+      if (minFee) profileFilter.consultationFee.$gte = parseFloat(String(minFee));
+      if (maxFee) profileFilter.consultationFee.$lte = parseFloat(String(maxFee));
     }
 
     // ── Build the user filter (for name search) ───────────────────────────
@@ -191,22 +407,44 @@ export const searchDoctors = async (
     profileFilter.user = { $in: matchingUserIds };
 
     // ── Execute query with pagination ─────────────────────────────────────
-    const [profiles, total] = await Promise.all([
-      DoctorProfile.find(profileFilter)
-        .populate("user", "name email avatar isVerified phone")
-        .sort({ averageRating: -1, experience: -1 })
-        .skip(skip)
-        .limit(limitNum),
-      DoctorProfile.countDocuments(profileFilter),
-    ]);
+    const profiles = await DoctorProfile.find(profileFilter)
+      .populate("user", "name email avatar isVerified isActive phone")
+      .sort({ averageRating: -1, experience: -1 });
+
+    const visibleProfiles = profiles.filter((profile) => {
+      const doctorUser = profile.user as any;
+      const visible =
+        !!doctorUser?.isVerified &&
+        doctorUser?.isActive !== false &&
+        isPublicDoctorProfileComplete(profile);
+
+      console.log("[doctors:list]", {
+        doctorId: doctorUser?._id?.toString?.(),
+        name: doctorUser?.name,
+        isVerified: doctorUser?.isVerified,
+        isActive: doctorUser?.isActive,
+        storedIsProfileComplete: profile.isProfileComplete,
+        computedIsProfileComplete: isPublicDoctorProfileComplete(profile),
+        availableDays: profile.availableDays?.map((d: any) => ({
+          day: d.day,
+          slots: d.slots?.length || 0,
+        })),
+        visible,
+      });
+
+      return visible;
+    });
+
+    const total = visibleProfiles.length;
+    const pagedProfiles = visibleProfiles.slice(skip, skip + limitNum);
 
     res.status(200).json({
       success: true,
       total,
       page: pageNum,
       totalPages: Math.ceil(total / limitNum),
-      count: profiles.length,
-      profiles,
+      count: pagedProfiles.length,
+      profiles: pagedProfiles,
     });
   } catch (error: any) {
     res.status(500).json({ success: false, message: error.message });
@@ -224,9 +462,7 @@ export const updateAvailableSlots = async (
   try {
     const { day, slots } = req.body;
 
-    const validDays = ["Monday","Tuesday","Wednesday","Thursday","Friday","Saturday","Sunday"];
-
-    if (!day || !validDays.includes(day)) {
+    if (!day || !VALID_DAYS.includes(day)) {
       res.status(400).json({ success: false, message: "Valid day is required." });
       return;
     }
@@ -247,10 +483,11 @@ export const updateAvailableSlots = async (
 
     if (dayIndex > -1) {
       // Replace existing day's slots
-      profile.availableDays[dayIndex].slots = slots;
+      profile.availableDays[dayIndex].slots = normalizeAvailableDays([{ day, slots }])[0]?.slots || [];
     } else {
       // Add new day
-      profile.availableDays.push({ day, slots });
+      const normalizedDay = normalizeAvailableDays([{ day, slots }])[0];
+      if (normalizedDay) profile.availableDays.push(normalizedDay);
     }
 
     await profile.save();
@@ -276,7 +513,8 @@ export const getDoctorSlots = async (
   try {
     const rawUserId = req.params.userId;
     const userId = Array.isArray(rawUserId) ? rawUserId[0] : rawUserId;
-    const { day } = req.query as { day: string };
+    const day = getQueryString(req.query.day);
+    const date = getQueryString(req.query.date);
 
     if (!mongoose.Types.ObjectId.isValid(userId)) {
       res.status(400).json({ success: false, message: "Invalid doctor ID." });
@@ -289,31 +527,96 @@ export const getDoctorSlots = async (
       return;
     }
 
-    if (day) {
+    console.log("[doctors:slots] request", {
+      userId,
+      rawQuery: req.query,
+      selectedDate: date,
+      requestedDay: day,
+      availableDays: profile.availableDays?.map((d: any) => ({
+        day: d.day,
+        slots: d.slots?.length || 0,
+      })),
+    });
+
+    if (day || date) {
+      const parsedDate = parseDateOnly(date);
+      const targetDay = parsedDate ? getDayName(parsedDate) : normalizeDayName(day);
+
+      if (!targetDay || !VALID_DAYS.includes(targetDay)) {
+        console.log("[doctors:slots] invalid day/date", {
+          selectedDate: date,
+          parsedDate,
+          calculatedDayName: targetDay,
+        });
+        res.status(400).json({ success: false, message: "Valid day or date is required." });
+        return;
+      }
+
       // Return slots for specific day only
-      const dayData = profile.availableDays.find((d) => d.day === day);
+      const dayData = profile.availableDays.find(
+        (d) => normalizeDayName(d.day) === targetDay
+      );
+      console.log("[doctors:slots] match", {
+        selectedDate: date,
+        calculatedDayName: targetDay,
+        matchedDayObject: dayData
+          ? { day: dayData.day, slots: dayData.slots?.length || 0 }
+          : null,
+      });
       if (!dayData) {
+        console.log("[doctors:slots] returned slots", { count: 0, slots: [] });
         res.status(200).json({
           success: true,
-          day,
+          day: targetDay,
           slots: [],
           message: "No slots available for this day.",
         });
         return;
       }
 
-      // Return only unbooked slots
-      const availableSlots = dayData.slots.filter((s) => !s.isBooked);
-      res.status(200).json({ success: true, day, slots: availableSlots });
+      let bookedSlotKeys = new Set<string>();
+      if (parsedDate) {
+        const { start, end } = getDateRange(parsedDate);
+        const appointments = await Appointment.find({
+          doctor: userId,
+          appointmentDate: { $gte: start, $lt: end },
+          status: { $ne: "cancelled" },
+        }).select("slot");
+
+        bookedSlotKeys = new Set(
+          appointments.map((appointment) =>
+            `${appointment.slot.startTime}-${appointment.slot.endTime}`
+          )
+        );
+      }
+
+      const availableSlots = dayData.slots.filter(
+        (slot) => !bookedSlotKeys.has(`${slot.startTime}-${slot.endTime}`)
+      );
+      console.log("[doctors:slots] returned slots", {
+        selectedDate: date,
+        calculatedDayName: targetDay,
+        bookedSlotKeys: Array.from(bookedSlotKeys),
+        count: availableSlots.length,
+        slots: availableSlots.map((slot: any) => ({
+          id: slot._id?.toString?.(),
+          startTime: slot.startTime,
+          endTime: slot.endTime,
+        })),
+      });
+      res.status(200).json({ success: true, day: targetDay, date, slots: availableSlots });
       return;
     }
 
-    // Return all days with unbooked slots
+    // Return all reusable weekly slots. Date-specific booking is handled by ?date=YYYY-MM-DD.
     const allSlots = profile.availableDays.map((d) => ({
       day: d.day,
-      slots: d.slots.filter((s) => !s.isBooked),
+      slots: d.slots,
     }));
 
+    console.log("[doctors:slots] returned all days because no date/day was provided", {
+      returnedDays: allSlots.map((d) => ({ day: d.day, slots: d.slots.length })),
+    });
     res.status(200).json({ success: true, availableDays: allSlots });
   } catch (error: any) {
     res.status(500).json({ success: false, message: error.message });
@@ -350,6 +653,11 @@ export const verifyDoctor = async (
 
     user.isVerified = isVerified;
     await user.save();
+
+    if (isVerified) {
+      const profile = await DoctorProfile.findOne({ user: userId });
+      if (profile) await profile.save();
+    }
 
     res.status(200).json({
       success: true,

@@ -8,8 +8,44 @@ import { sendNotification } from "../socket/notificationService";
 import { io } from "../app";
 
 // ─── Helper: get day name from a Date object ──────────────────────────────
+const VALID_DAYS = ["Monday","Tuesday","Wednesday","Thursday","Friday","Saturday","Sunday"];
+
+const parseDateOnly = (value: string): Date | null => {
+  const match = value.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (!match) return null;
+
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const parsed = new Date(year, month - 1, day, 12, 0, 0, 0);
+
+  if (
+    parsed.getFullYear() !== year ||
+    parsed.getMonth() !== month - 1 ||
+    parsed.getDate() !== day
+  ) {
+    return null;
+  }
+
+  return parsed;
+};
+
 const getDayName = (date: Date): string => {
-  return date.toLocaleDateString("en-US", { weekday: "long" });
+  return VALID_DAYS[date.getDay() === 0 ? 6 : date.getDay() - 1];
+};
+
+const normalizeDayName = (value?: string): string | undefined => {
+  if (!value) return undefined;
+  const lower = value.trim().toLowerCase();
+  return VALID_DAYS.find((day) => day.toLowerCase() === lower);
+};
+
+const getDateRange = (date: Date) => {
+  const start = new Date(date);
+  start.setHours(0, 0, 0, 0);
+  const end = new Date(start);
+  end.setDate(start.getDate() + 1);
+  return { start, end };
 };
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -26,14 +62,21 @@ export const bookAppointment = async (
 
   try {
     const patientId = req.user?._id;
-    const { doctorId, appointmentDate, slotId, patientNote } = req.body;
+    const {
+      doctorId,
+      appointmentDate,
+      slotId,
+      slotStartTime,
+      slotEndTime,
+      patientNote,
+    } = req.body;
 
     // ── 1. Validate inputs ────────────────────────────────────────────────
-    if (!doctorId || !appointmentDate || !slotId) {
+    if (!doctorId || !appointmentDate || (!slotId && (!slotStartTime || !slotEndTime))) {
       await session.abortTransaction();
       res.status(400).json({
         success: false,
-        message: "doctorId, appointmentDate and slotId are required.",
+        message: "doctorId, appointmentDate and slotId or slot time are required.",
       });
       return;
     }
@@ -76,12 +119,12 @@ export const bookAppointment = async (
     }
 
     // ── 4. Parse date and find day ────────────────────────────────────────
-    const parsedDate = new Date(appointmentDate);
-    if (isNaN(parsedDate.getTime())) {
+    const parsedDate = parseDateOnly(appointmentDate);
+    if (!parsedDate) {
       await session.abortTransaction();
       res.status(400).json({
         success: false,
-        message: "Invalid appointmentDate format. Use ISO format: YYYY-MM-DD",
+        message: "Invalid appointmentDate format. Use YYYY-MM-DD.",
       });
       return;
     }
@@ -99,11 +142,30 @@ export const bookAppointment = async (
     }
 
     const dayName = getDayName(parsedDate);
+    console.log("[appointments:book] date/day", {
+      doctorId,
+      selectedDate: appointmentDate,
+      parsedDate,
+      calculatedDayName: dayName,
+      doctorProfile: {
+        isProfileComplete: doctorProfile.isProfileComplete,
+        availableDays: doctorProfile.availableDays?.map((d: any) => ({
+          day: d.day,
+          slots: d.slots?.length || 0,
+        })),
+      },
+    });
 
     // ── 5. Find the day in doctor's schedule ──────────────────────────────
     const daySchedule = doctorProfile.availableDays.find(
-      (d) => d.day === dayName
+      (d) => normalizeDayName(d.day) === dayName
     );
+    console.log("[appointments:book] matched day", {
+      calculatedDayName: dayName,
+      matchedDayObject: daySchedule
+        ? { day: daySchedule.day, slots: daySchedule.slots?.length || 0 }
+        : null,
+    });
 
     if (!daySchedule) {
       await session.abortTransaction();
@@ -116,7 +178,26 @@ export const bookAppointment = async (
 
     // ── 6. Find and lock the slot ─────────────────────────────────────────
     const slot = daySchedule.slots.find((s: any) => {
-      return s._id?.toString() === slotId.toString();
+      const idMatches = slotId && s._id?.toString() === slotId.toString();
+      const timeMatches =
+        slotStartTime &&
+        slotEndTime &&
+        s.startTime === slotStartTime &&
+        s.endTime === slotEndTime;
+
+      return idMatches || timeMatches;
+    });
+    console.log("[appointments:book] matched slot", {
+      requestedSlotId: slotId,
+      slotStartTime,
+      slotEndTime,
+      matchedSlot: slot
+        ? {
+            id: (slot as any)._id?.toString?.(),
+            startTime: slot.startTime,
+            endTime: slot.endTime,
+          }
+        : null,
     });
 
     if (!slot) {
@@ -125,7 +206,16 @@ export const bookAppointment = async (
       return;
     }
 
-    if (slot.isBooked) {
+    const { start, end } = getDateRange(parsedDate);
+    const existingDoctorAppointment = await Appointment.findOne({
+      doctor: doctorId,
+      appointmentDate: { $gte: start, $lt: end },
+      "slot.startTime": slot.startTime,
+      "slot.endTime": slot.endTime,
+      status: { $ne: "cancelled" },
+    }).session(session);
+
+    if (existingDoctorAppointment) {
       await session.abortTransaction();
       res.status(409).json({
         success: false,
@@ -137,9 +227,9 @@ export const bookAppointment = async (
     // ── 7. Check patient doesn't already have appointment same date+slot ──
     const existingAppointment = await Appointment.findOne({
       patient: patientId,
-      doctor: doctorId,
-      appointmentDate: parsedDate,
-      "slot.slotId": slotId,
+      appointmentDate: { $gte: start, $lt: end },
+      "slot.startTime": slot.startTime,
+      "slot.endTime": slot.endTime,
       status: { $nin: ["cancelled"] },
     }).session(session);
 
@@ -152,11 +242,7 @@ export const bookAppointment = async (
       return;
     }
 
-    // ── 8. Mark slot as booked ────────────────────────────────────────────
-    slot.isBooked = true;
-    await doctorProfile.save({ session });
-
-    // ── 9. Create appointment ─────────────────────────────────────────────
+    // ── 8. Create appointment. Weekly profile slots remain reusable for future dates.
     const appointment = await Appointment.create(
       [
         {
@@ -166,7 +252,7 @@ export const bookAppointment = async (
           appointmentDate: parsedDate,
           day: dayName,
           slot: {
-            slotId: new mongoose.Types.ObjectId(slotId),
+            slotId: (slot as any)._id || new mongoose.Types.ObjectId(),
             startTime: slot.startTime,
             endTime: slot.endTime,
           },
